@@ -1,4 +1,5 @@
 import os 
+import gc
 import glob
 import tqdm
 import logging
@@ -121,7 +122,7 @@ def metadata_from_filename(filename):
     
     except Exception as e: 
         
-        logging.error(f"Error {e}")
+        logging.error(f"Error parsing metadata from {filename}: {e}")
         raise 
 
 
@@ -144,8 +145,8 @@ def load_raw_data(filepath):
 
     try:
 
-
-        df = pd.read_csv(filepath)
+        # optimize memory
+        df = pd.read_csv(filepath, usecols=lambda c: c in REQUIRED_DATA)
 
         # ---------- verify if the csv data is valid  ---------
         
@@ -165,144 +166,106 @@ def load_raw_data(filepath):
 
     
     except Exception as e: 
-        logger.error(f"Error {e}")
+        logger.error(f"Error loading {filepath}: {e}")
         raise
 
 
 
 def compute_features(msg_seq, msg_rx, msg_tx, qos, topology, freq):
     """
-    Returns the features for trainning the TCN
+    Computes the 6 input features for training the TCN as a float32 NumPy array.
 
-    Arguments: 
+    Arguments:
         - msg_seq: raw data of the messages seq id
-        - msg_rx: raw data of the message reception time 
-        - msg_tx: raw data of the message transmission time 
-        - qos: id for the selected qos policy 
-        - topology: id for the selected topology 
-        - freq: raw value of the selected frequency 
+        - msg_rx: raw data of the message reception time
+        - msg_tx: raw data of the message transmission time
+        - qos: id for the selected qos policy
+        - topology: id for the selected topology
+        - freq: raw value of the selected frequency
 
-    
-    Return: 
-        - features: structure of data to train the neural network
-    
+    Returns:
+        - features: np.ndarray of shape (N, 6) with dtype float32
     """
 
 
-    try: 
 
-        # ------------ calculate the metric(s -----------------
-        # -- latency 
-        l_t = msg_rx - msg_tx
-
-
-        # -- inter-arrival time (a(t))
-        a_t = msg_rx - msg_rx.shift(1)
-        a_t.iloc[0] = 0.0
-
-        # -- sequence delta
-        max_seq_seen = -1.0
-        delta_sigma = []
-
-        for seq in msg_seq: 
-
-            if max_seq_seen == -1: 
-                delta = 0
-                max_seq_seen = seq
-
-            elif seq > max_seq_seen: 
-                gap = seq - max_seq_seen
-                delta = gap - 1 
-                max_seq_seen = seq
-
-            else: 
-                delta = 1
-
-            delta_sigma.append(delta)
-
-        # convert from nanoseconds to milliseconds
-        l_t_ms = l_t/1e6
-        a_t_ms = a_t/1e6
-            
-        # -- normalized frequence 
-        freq_norm = freq/FREQ_MAX
-
-        # -- qos 
-        q_col = np.full(len(msg_seq), qos)
-
-        # -- topology 
-        c_col = np.full(len(msg_seq), topology)
+    try:
+        seq_arr = msg_seq.to_numpy(dtype=np.float64)
+        tx_arr = msg_tx.to_numpy(dtype=np.float64)
+        rx_arr = msg_rx.to_numpy(dtype=np.float64)
 
 
-        # ----------- build feature DataFrame 
-        features = pd.DataFrame({
-            "l_t": l_t_ms,             # latency 
-            "a_t": a_t_ms,                 # Inter-arrival time
-            "delta_seq": delta_sigma,     # Packet loss 
-            "f_norm": freq_norm,        # Normalized frequency 
-            "q_t": q_col,               # QoS policy 
-            "c_t": c_col                # Scenario Topology 
-        })
+
+        # -- latency (ns -> ms)
+        l_t_ms = (rx_arr - tx_arr) / 1e6
 
 
-        # --------- debug 
 
-        logging.debug(f"Features: \n{features}\n")
+        # -- inter-arrival time a(t) (ns -> ms)
+        a_t_ms = np.empty_like(rx_arr)
+        a_t_ms[0] = 0.0
+        a_t_ms[1:] = (rx_arr[1:] - rx_arr[:-1]) / 1e6
 
 
-        if features.isna().values.any(): 
-            logger.warning(f"The DataFrame has a NaN value at {features.isna().any()}")
 
-        elif features is None: 
-            raise ValueError(f"The DataFrame is empty!")
+        # -- vectorized sequence delta (packet loss / out-of-order detection)
+        running_max = np.maximum.accumulate(seq_arr)
+        prev_max = np.roll(running_max, 1)
+        prev_max[0] = -1.0
+
+
+
+        delta_sigma = np.where(
+            seq_arr > prev_max,
+            seq_arr - prev_max - 1.0,
+            1.0
+        )
+        delta_sigma[0] = 0.0
+
+
+
+        # -- metadata columns
+        n_rows = len(seq_arr)
+        freq_norm = np.full(n_rows, freq / FREQ_MAX, dtype=np.float32)
+        q_col = np.full(n_rows, qos, dtype=np.float32)
+        c_col = np.full(n_rows, topology, dtype=np.float32)
+
+
+
+        # -- stack directly into a contiguous float32 matrix of shape (N, 6)
+        features = np.column_stack([
+            l_t_ms.astype(np.float32),
+            a_t_ms.astype(np.float32),
+            delta_sigma.astype(np.float32),
+            freq_norm,
+            q_col,
+            c_col,
+        ])
+
+
+
+        if np.isnan(features).any():
+            logger.warning("Feature matrix contains NaN values!")
+
+
 
         return features
 
-    except Exception as e: 
-        logger.error(f"Error: {e}")
+
+
+    except Exception as e:
+        logger.error(f"Error computing features: {e}")
         raise
 
 
 
 
-def compute_sliding_window(features, window_size):
-
-    """
-    Transform the matrix of features (N,6) in sliding window 
-
-    Arguments: 
-        - features: matrix of data
-        - window_size: value of the window size 
-    
-    Returns: 
-        - X: sliding window
-    """
-
-    try: 
-        data = features.values
-
-        windows = np.lib.stride_tricks.sliding_window_view(
-                data, 
-                window_shape=window_size, 
-                axis=0
-            )
-
-        X = windows.transpose(0,2,1) # transpose to (sample, feature, tempo)
-
-
-        # --------- debug ---------
-        logger.debug(X)
-
-        return X
-
-    except Exception as e:
-        logger.error(f"Error {e}")
 
 
 
 class MultiHorizonDataset(Dataset):
 
-    def __init__(self, X_windows, latency_series, horizons = HORIZONS, max_horizon = HORIZON_MAX):
+    def __init__(self, features_array, window_size=WINDOW_SIZE, horizons=HORIZONS, max_horizon=HORIZON_MAX):
         """
         Creates a Pytorch Dataset that pairs sliding windows of feature (X) with their corresponding future latency targets (Y) across multiple horizons 
 
@@ -321,25 +284,16 @@ class MultiHorizonDataset(Dataset):
 
         self.horizons = horizons
         self.max_horizon = max_horizon
-
-        
-        # ----------- create the tensor for X -----------------
-        X_windows = X_windows[:-max_horizon]
-        self.X = torch.tensor(X_windows, dtype=torch.float32)
-        
-
-        # ---------- create the tensor for Y ------------------
-        self.Y = []
-
-        for i in range(len(self.X)): 
-
-            window_end_idx = i + 49         # totalizing 50 samples 
-
-            target = [latency_series[window_end_idx+h] for h in horizons]
-            self.Y.append(target)
+        self.window_size = window_size
 
 
-        self.Y = torch.tensor(self.Y, dtype=torch.float32)  
+        # -------- store the 2D sequence once in float32
+        self.data = torch.as_tensor(features_array, dtype=torch.float32)
+        self.latency = self.data[:, 0]
+
+
+        # -------- number of valid sliding windows that have targets up to max_horizon
+        self.num_samples = max(0, len(self.data) - self.window_size - self.max_horizon + 1)
 
 
 
@@ -350,7 +304,8 @@ class MultiHorizonDataset(Dataset):
         Returns: 
             - int: number of samples available (size of the X tensor)
         """
-        return len(self.X)
+        return self.num_samples
+
 
 
 
@@ -366,12 +321,48 @@ class MultiHorizonDataset(Dataset):
                 - X_sample: tensor of shape (window_size, 6) with the historical features
                 - Y_target: tensor of shape (len(horizons),) with the future latency values
         """
-        return self.X[index], self.Y[index]
+
+
+        window_end = index + self.window_size
+        x_sample = self.data[index:window_end]
+
+
+
+        last_idx = window_end - 1 
+        y_target = torch.stack([self.latency[last_idx + h] for h in self.horizons])
+
+
+
+        return x_sample, y_target
 
 
 
 
-def build_dataloader(folder_path, batch_size = 64, shuffle = True):
+def load_single_file_dataset(filepath): 
+
+    """
+    Helper function so all intermediate Pandas/NumPy buffers go out of scope
+    and are freed immediately after each file is processed.
+    """
+
+    qos, freq_hz, topology = metadata_from_filename(filename=filepath)
+    msg_seq_raw, msg_tx_raw, msg_rx_raw = load_raw_data(filepath=filepath)
+    features = compute_features(
+        msg_seq=msg_seq_raw, 
+        msg_rx= msg_rx_raw, 
+        msg_tx= msg_tx_raw, 
+        qos= qos, 
+        topology= topology, 
+        freq= freq_hz
+    )
+
+    return MultiHorizonDataset(features_array=features)
+
+
+
+
+
+def build_dataloader(folder_path, batch_size = 64, shuffle = True, num_workers = 0):
 
     """
     Loads all CSVs files from a directory, proccess telemetry features into sliding windows and returns 
@@ -387,11 +378,13 @@ def build_dataloader(folder_path, batch_size = 64, shuffle = True):
     """ 
 
     # Find all CSV files in the target directory
-    all_files = glob.glob(os.path.join(folder_path, "*.csv"))
+    all_files = sorted(glob.glob(os.path.join(folder_path, "*.csv")))
+
 
     if not all_files: 
         raise ValueError(f"Could not find CSV files in {folder_path}!")
     logger.info(f"Found {len(all_files)} files in {folder_path}")
+
 
     datasets = []
 
@@ -399,25 +392,14 @@ def build_dataloader(folder_path, batch_size = 64, shuffle = True):
     for filepath in tqdm.tqdm(all_files, desc=f"Loading {os.path.basename(folder_path)}"): 
 
         try: 
+            dataset = load_single_file_dataset(filepath)
 
-            # extract network parameters encoded in each file 
-            qos, freq_hz, topology = metadata_from_filename(filename=filepath)
+            if len(dataset) > 0: 
+                datasets.append(dataset)
 
-            # load raw data
-            msg_seq_raw, msg_tx_raw, msg_rx_raw = load_raw_data(filepath=filepath)
+            else: 
+                logger.warning(f"Skipping {filepath}: not enough rows for window + horizon.")
 
-            # compute engineered features
-            features = compute_features(msg_seq=msg_seq_raw, msg_rx=msg_rx_raw, msg_tx=msg_tx_raw, 
-                                        qos=qos, topology=topology, freq=freq_hz)
-
-            # segment features into fixed-lenght sliding windows for time-series modeling
-            X_windows = compute_sliding_window(features=features, window_size=WINDOW_SIZE)
-            latency_array = features["l_t"].values
-
-            # create a dataset instance for the current file and store it
-            dataset = MultiHorizonDataset(X_windows=X_windows, latency_series=latency_array)
-            datasets.append(dataset)
-            
         except Exception as e: 
 
             # log file-level error without the rest of the pipeline
@@ -434,8 +416,8 @@ def build_dataloader(folder_path, batch_size = 64, shuffle = True):
         full_dataset, 
         batch_size=batch_size, 
         shuffle=shuffle, 
-        num_workers=4, 
-        pin_memory=True
+        num_workers=num_workers, 
+        pin_memory=torch.cuda.is_available(),
     )
 
 
