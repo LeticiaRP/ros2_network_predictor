@@ -1,3 +1,4 @@
+import gc
 import torch
 import logging
 from data_pipeline import QUANTILES, HORIZONS, build_dataloader
@@ -9,11 +10,13 @@ BETA = 0.5
 
 
 # --------- Tranning configurations ---------------
-DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
-LR = 1e-3
-BATCH_SIZE = 64
+DEVICE = ("cuda" if torch.cuda.is_available() 
+            else "xpu" if hasattr(torch, "xpu") and torch.xpu.is_available()
+            else "cpu")
+LR = 2e-3
+BATCH_SIZE = 256
 EPOCHS = 50
-N_WORKERS = 4
+N_WORKERS = 0
 
 
 logger = logging.getLogger("[TCN TRAIN]")
@@ -100,6 +103,16 @@ def train_model(train_loader, val_loader):
         # compute mean validation loss and log epoch metrics 
         avg_val_loss = val_loss / len(val_loader)
         scheduler.step(avg_val_loss)
+
+
+        # empty cache between epochs 
+        gc.collect()
+        if DEVICE == "xpu" and hasattr(torch, "xpu"): 
+            torch.xpu.empty_cache()
+        elif DEVICE == "cuda": 
+            torch.cuda.empty_cache()
+
+
         
         logging.info(f"Epoch {epoch+1:02d}/{EPOCHS} | Train Loss: {avg_train_loss:.5f} | Val Loss: {avg_val_loss:.5f}")
 
